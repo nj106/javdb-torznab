@@ -1,0 +1,22 @@
+# 部署时经 Portainer 建 Stack，env 值放 Stack 环境变量，不写死在仓库。
+# 数据卷复用旧挂载目录 /Docker/javdb-torznab（ids.json 缓存 3526 条 + cookie.txt），
+# bind 到 /data；app.py 兼容旧 ids.json 格式与 cookie.txt，results.json 新建。
+services:
+  javdb-torznab:
+    image: ghcr.io/nj106/javdb-torznab:latest
+    container_name: javdb-torznab
+    network_mode: bridge
+    restart: unless-stopped
+    mem_limit: 256m
+    ports:
+      - "9797:9797"
+    volumes:
+      - ${JAVDB_DATA_HOST_PATH}:/data
+    environment:
+      - PORT=9797
+      - DATA_DIR=/data
+      - HTTP_PROXY=${HTTP_PROXY}
+      - HTTPS_PROXY=${HTTPS_PROXY}
+      - NO_PROXY=localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+    labels:
+      - com.centurylinklabs.watchtower.enable=true
