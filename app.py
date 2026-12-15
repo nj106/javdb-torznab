@@ -292,15 +292,21 @@ def find_id(code):
     return vid, bool(vid) or not (failed or pages_failed[0])
 
 
+def _ed2k_size(link):
+    m = re.match(r"ed2k://\|file\|[^|]*\|(\d+)\|", link or "")
+    return int(m.group(1)) if m else 0
+
+
 def parse_magnets(page_html, code):
     start = page_html.find('id="magnets-content"')
     seg = page_html[start:] if start >= 0 else ""
     out = []
     for block in re.split(r'(?=<div class="item[ "])', seg)[1:]:
-        mm = re.search(r'href="(magnet:[^"]+)"', block)
+        mm = re.search(r'href="((?:magnet:|ed2k://)[^"]+)"', block)
         if not mm:
             continue
         magnet = html.unescape(mm.group(1))
+        link_type = "ed2k" if magnet.startswith("ed2k://") else "magnet"
         name = re.search(r'<span class="name">([^<]*)</span>', block)
         name = html.unescape(name.group(1).strip()) if name else code
         size = re.search(r'data-size="(\d+)"', block)
@@ -308,8 +314,8 @@ def parse_magnets(page_html, code):
         files = re.search(r'data-files="(\d+)"', block)
         tags = re.findall(r'<span class="tag[^"]*">([^<]+)</span>', block)
         ih = re.search(r"btih:([A-Za-z0-9]+)", magnet)
-        out.append({"magnet": magnet, "name": name,
-                    "size": int(size.group(1)) * 1048576 if size else 0,
+        out.append({"magnet": magnet, "link_type": link_type, "name": name,
+                    "size": int(size.group(1)) * 1048576 if size else _ed2k_size(magnet),
                     "date": date.group(1) if date else "",
                     "files": int(files.group(1)) if files else 0,
                     "tags": [t.strip() for t in tags],
@@ -320,7 +326,7 @@ def parse_magnets(page_html, code):
 def lookup(code):
     """Returns (vid, magnets) using persistent result cache."""
     c = RESULTS.get(code)
-    if c:
+    if c and c.get("v") == 2:
         ttl = HIT_TTL if c.get("magnets") else MISS_TTL
         if time.time() - c.get("ts", 0) < ttl:
             return c.get("vid", ""), c.get("magnets", [])
@@ -343,7 +349,7 @@ def lookup(code):
     else:
         mags = []
     with lock:
-        RESULTS[code] = {"ts": time.time(), "vid": vid or "", "magnets": mags}
+        RESULTS[code] = {"ts": time.time(), "vid": vid or "", "magnets": mags, "v": 2}
     save_results()
     return vid or "", mags
 
@@ -373,13 +379,17 @@ def rss(items):
             pub = formatdate(time.mktime(time.strptime(m["date"], "%Y%m%d")), usegmt=True)
         except Exception:
             pub = formatdate(usegmt=True)
-        mag = escape(m["magnet"])
-        x.append(f'<item><title>{escape(title)}</title><guid>{escape(m["hash"] or m["magnet"])}</guid>'
+        mag = escape(m["magnet"], {'"': "&quot;"})
+        is_ed2k = m["magnet"].startswith("ed2k://")
+        guid = escape(m["magnet"]) if is_ed2k else escape(m["hash"] or m["magnet"])
+        attrs = "" if is_ed2k else (f'<torznab:attr name="magneturl" value="{mag}"/>'
+                                    f'<torznab:attr name="infohash" value="{m["hash"]}"/>')
+        x.append(f'<item><title>{escape(title)}</title><guid>{guid}</guid>'
                  f'<comments>{escape(BASE + "/v/" + vid)}</comments><description>{escape(title + tags)}</description>'
                  f'<link>{mag}</link><pubDate>{pub}</pubDate><size>{size}</size>'
                  f'<enclosure url="{mag}" length="{size}" type="application/x-bittorrent"/>'
                  f'<torznab:attr name="category" value="6000"/><torznab:attr name="size" value="{size}"/>'
-                 f'<torznab:attr name="magneturl" value="{mag}"/><torznab:attr name="infohash" value="{m["hash"]}"/>'
+                 + attrs +
                  f'<torznab:attr name="files" value="{m["files"]}"/>'
                  f'<torznab:attr name="seeders" value="{SEEDERS}"/><torznab:attr name="peers" value="{SEEDERS}"/></item>')
     x.append("</channel></rss>")

@@ -39,7 +39,7 @@ assert mags[0]['tags'] == ['字幕']
 # 空结果 / caps / 空 q 回缓存
 assert '<item>' not in app.rss([])
 assert '<caps>' in app.caps_xml()
-app.RESULTS['SNOS-494'] = {'ts': 9999999999, 'vid': 'vid1', 'magnets': [m]}
+app.RESULTS['SNOS-494'] = {'ts': 9999999999, 'vid': 'vid1', 'magnets': [m], 'v': 2}
 assert app.search('') and app.search('')[0][0] == 'SNOS-494'
 # 命中缓存不联网
 vid, got = app.lookup('SNOS-494')
@@ -72,4 +72,11 @@ assert len(alerts) == 2 and '恢复' in alerts[1][0]
 app.record_success()  # 正常时成功不发通知
 assert len(alerts) == 2
 
+# ed2k 解析与透传（guid=ed2k 链接、无 magneturl）
+page_ed = page.replace('href="magnet:?xt=urn:btih:DEADBEEF&amp;dn=x"',
+                       'href="ed2k://|file|STARS-842_restored_wm.mp4|6019137203|2F2C53B5F4580449FAC3DEAAC74B3C53|/"')
+eds = app.parse_magnets(page_ed, 'STARS-842')
+assert len(eds) == 1 and eds[0]['link_type'] == 'ed2k' and eds[0]['magnet'].startswith('ed2k://')
+xml_ed = app.rss([('STARS-842', 'vid2', eds[0])])
+assert '<guid>ed2k://|file|' in xml_ed and 'magneturl' not in xml_ed and 'ed2k://' in xml_ed
 print('UNIT_OK')
