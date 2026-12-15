@@ -111,9 +111,15 @@ def scan_list(page_html):
 
 
 def find_id(code):
+    """Returns (vid_or_None, conclusive).
+
+    conclusive=False means the lookup failed (e.g. expired cookie -> 302
+    loop) rather than proving the code does not exist; callers must not
+    cache that as a 24h miss (2026-12-15: account suspension + stale
+    cookie hid new codes for a day)."""
     if code in IDS:
-        return IDS[code]
-    hits, searched = {}, False
+        return IDS[code], True
+    hits, searched, failed = {}, False, False
     if time.time() > SEARCH_OFF[0] or (user_cookie() and time.time() - SEARCH_OFF[1] > 300):
         try:
             hits = scan_list(fetch("/search?q=" + urllib.parse.quote(code) + "&f=all"))
@@ -122,17 +128,21 @@ def find_id(code):
             log("search failed, using code listing for 30 min:", e)
             SEARCH_OFF[0] = time.time() + 1800
             SEARCH_OFF[1] = time.time()
+            failed = True
+    else:
+        failed = True  # search suppressed after a recent failure: not proof of absence
     with lock:
         IDS.update(hits)
     if code in hits:
         save_ids()
-        return hits[code]
+        return hits[code], True
     if searched:
         save_ids()
-        return None
+        return None, True
     prefix = code.split("-")[0]
     num = int(re.sub(r"\D", "", code.split("-")[1]) or 0)
     pages = {}
+    pages_failed = [False]
 
     def page(n):
         if n not in pages:
@@ -141,6 +151,7 @@ def find_id(code):
             except Exception as e:
                 log("video_codes failed", prefix, n, e)
                 h = {}
+                pages_failed[0] = True
             with lock:
                 IDS.update(h)
             nums = sorted(int(re.sub(r"\D", "", c.split("-")[1]) or 0) for c in h if c.startswith(prefix + "-"))
@@ -166,7 +177,8 @@ def find_id(code):
             break
         page(n)
     save_ids()
-    return IDS.get(code)
+    vid = IDS.get(code)
+    return vid, bool(vid) or not (failed or pages_failed[0])
 
 
 def parse_magnets(page_html, code):
@@ -201,7 +213,10 @@ def lookup(code):
         ttl = HIT_TTL if c.get("magnets") else MISS_TTL
         if time.time() - c.get("ts", 0) < ttl:
             return c.get("vid", ""), c.get("magnets", [])
-    vid = find_id(code)
+    vid, conclusive = find_id(code)
+    if not vid and not conclusive:
+        log("lookup inconclusive (upstream failure), not caching miss:", code)
+        return "", []
     mags = parse_magnets(fetch("/v/" + vid), code) if vid else []
     with lock:
         RESULTS[code] = {"ts": time.time(), "vid": vid or "", "magnets": mags}
@@ -269,7 +284,11 @@ def search(q):
     code = extract_code(q)
     if not code:
         return cached_items()  # Prowlarr create-test sends empty q; empty result = judged faulty
-    vid, mags = lookup(code)
+    try:
+        vid, mags = lookup(code)
+    except Exception as e:
+        log("search error", code, repr(e))
+        return []
     log("search", code, vid, len(mags), "magnets")
     return [(code, vid, m) for m in mags]
 
