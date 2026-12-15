@@ -45,4 +45,31 @@ assert app.search('') and app.search('')[0][0] == 'SNOS-494'
 vid, got = app.lookup('SNOS-494')
 assert vid == 'vid1' and got == [m]
 
+# 故障感知：连续失败达阈值 -> 告警一次 + 退避；退避内 lookup 不联网；恢复 -> 恢复通知
+alerts = []
+app.pushover = lambda t, m: alerts.append((t, m)) or True
+app.HEALTH.update(streak=0, down=False, backoff_until=0.0, backoff_s=app.BACKOFF_BASE)
+err = Exception('HTTP Error 302: redirect infinite loop')
+app.record_failure(err); app.record_failure(err)
+assert not app.HEALTH['down'] and not alerts
+app.record_failure(err)
+assert app.HEALTH['down'] and len(alerts) == 1 and '故障' in alerts[0][0]
+assert app.upstream_paused()
+try:
+    app.lookup('ZZZZ-999'); assert False, 'paused lookup must raise UpstreamDown (503)'
+except app.UpstreamDown:
+    pass
+try:
+    app.search(''); assert False, 'empty-q test while down must raise (Prowlarr health alert)'
+except app.UpstreamDown:
+    pass
+assert 'ZZZZ-999' not in app.RESULTS
+app.record_failure(err)  # 探活仍失败：退避翻倍，6h 内不重复告警
+assert len(alerts) == 1 and app.HEALTH['backoff_s'] == app.BACKOFF_BASE * 2
+app.record_success()
+assert not app.HEALTH['down'] and app.HEALTH['streak'] == 0
+assert len(alerts) == 2 and '恢复' in alerts[1][0]
+app.record_success()  # 正常时成功不发通知
+assert len(alerts) == 2
+
 print('UNIT_OK')

@@ -3,7 +3,13 @@
 Stdlib only. Env: JAVDB_BASE, PORT (9797), APIKEY/TORZNAB_API_KEY (optional),
 JAVDB_COOKIE (optional logged-in cookie; or cookie.txt in DATA_DIR, legacy compat),
 DATA_DIR (/data), HTTPS_PROXY/HTTP_PROXY honoured by urllib.
-Cache: ids.json (code->vid, legacy format reused), results.json (hit 7d / miss 24h)."""
+PUSHOVER_USER/PUSHOVER_TOKEN[/PUSHOVER_DEVICE]: fault alerts (optional).
+Cache: ids.json (code->vid, legacy format reused), results.json (hit 7d / miss 24h).
+Health: 3 consecutive upstream search/detail failures (302 loop, login
+redirect, network) => account-anomaly state: one Pushover alert, upstream
+lookups paused with exponential backoff (30m -> 6h cap, cached hits still
+served), probe after backoff, Pushover again on recovery. Repeat alerts
+while down are throttled to one per 6h."""
 import html, json, os, re, threading, time, urllib.parse, urllib.request, http.cookiejar
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +35,15 @@ lock = threading.Lock()
 net_lock = threading.Lock()
 last_req = [0.0]
 SEARCH_OFF = [0.0, 0.0]
+
+FAIL_THRESHOLD = int(os.environ.get("FAIL_THRESHOLD", "3"))
+BACKOFF_BASE = int(os.environ.get("BACKOFF_BASE_S", "1800"))
+BACKOFF_MAX = int(os.environ.get("BACKOFF_MAX_S", str(6 * 3600)))
+ALERT_REPEAT = int(os.environ.get("ALERT_REPEAT_S", str(6 * 3600)))
+HEALTH_FILE = os.path.join(DATA, "health.json")
+health_lock = threading.Lock()
+HEALTH = {"streak": 0, "down": False, "since": 0.0, "last_alert": 0.0,
+          "backoff_until": 0.0, "backoff_s": BACKOFF_BASE, "last_error": ""}
 
 
 def _load(path, default):
@@ -56,6 +71,100 @@ def _save(path, obj):
     with open(tmp, "w") as f:
         json.dump(obj, f)
     os.replace(tmp, path)
+
+
+def _health_load():
+    saved = _load(HEALTH_FILE, {})
+    if isinstance(saved, dict):
+        HEALTH.update({k: saved[k] for k in HEALTH if k in saved})
+
+
+def _health_save():
+    try:
+        _save(HEALTH_FILE, HEALTH)
+    except Exception as e:
+        log("health save failed", e)
+
+
+def pushover(title, message):
+    user = os.environ.get("PUSHOVER_USER", "").strip()
+    token = os.environ.get("PUSHOVER_TOKEN", "").strip()
+    if not user or not token:
+        log("pushover not configured, alert skipped:", title)
+        return False
+    fields = {"token": token, "user": user, "title": title, "message": message}
+    device = os.environ.get("PUSHOVER_DEVICE", "").strip()
+    if device:
+        fields["device"] = device
+
+    def send():
+        try:
+            req = urllib.request.Request(
+                "https://api.pushover.net/1/messages.json",
+                data=urllib.parse.urlencode(fields).encode(),
+                headers={"User-Agent": UA})
+            with urllib.request.build_opener(
+                    urllib.request.ProxyHandler()).open(req, timeout=20) as r:
+                log("pushover sent", title, r.status)
+        except Exception as e:  # never log fields: they carry credentials
+            log("pushover send failed", title, type(e).__name__)
+
+    threading.Thread(target=send, daemon=True).start()
+    return True
+
+
+def record_success():
+    with health_lock:
+        was_down = HEALTH["down"]
+        HEALTH.update(streak=0, down=False, backoff_until=0.0,
+                      backoff_s=BACKOFF_BASE, last_error="")
+        _health_save()
+    if was_down:
+        log("upstream recovered")
+        pushover("javdb 索引器已恢复",
+                 "上游搜索恢复正常，退避停查已解除。")
+
+
+def record_failure(err):
+    now = time.time()
+    alert = None
+    with health_lock:
+        HEALTH["streak"] += 1
+        HEALTH["last_error"] = f"{type(err).__name__}: {err}"[:200]
+        if not HEALTH["down"] and HEALTH["streak"] >= FAIL_THRESHOLD:
+            HEALTH.update(down=True, since=now, backoff_s=BACKOFF_BASE,
+                          backoff_until=now + BACKOFF_BASE, last_alert=now)
+            alert = (f"连续 {HEALTH['streak']} 次上游搜索失败"
+                     f"（{HEALTH['last_error']}），疑似 JavDB 账号临时停用"
+                     f"或 cookie 失效。已退避停查 {BACKOFF_BASE // 60} 分钟，"
+                     "恢复后自动通知；无需换 cookie，先等账号恢复。")
+        elif HEALTH["down"]:
+            HEALTH["backoff_s"] = min(HEALTH["backoff_s"] * 2, BACKOFF_MAX)
+            HEALTH["backoff_until"] = now + HEALTH["backoff_s"]
+            if now - HEALTH["last_alert"] >= ALERT_REPEAT:
+                HEALTH["last_alert"] = now
+                alert = (f"上游仍异常（{HEALTH['last_error']}），"
+                         f"退避延长至 {HEALTH['backoff_s'] // 60} 分钟。")
+        _health_save()
+        down, until = HEALTH["down"], HEALTH["backoff_until"]
+    if alert:
+        log("upstream fault:", alert)
+        pushover("javdb 索引器故障", alert)
+    return down, until
+
+
+class UpstreamDown(Exception):
+    """Upstream fault state: handler answers 503 so Prowlarr marks the
+    indexer unavailable and its Pushover health alert fires (all four
+    indexers share that channel; direct Pushover here is optional)."""
+
+
+def upstream_paused():
+    with health_lock:
+        return HEALTH["down"] and time.time() < HEALTH["backoff_until"]
+
+
+_health_load()
 
 
 def save_ids():
@@ -124,8 +233,10 @@ def find_id(code):
         try:
             hits = scan_list(fetch("/search?q=" + urllib.parse.quote(code) + "&f=all"))
             searched = bool(hits)
+            record_success()
         except Exception as e:
             log("search failed, using code listing for 30 min:", e)
+            record_failure(e)
             SEARCH_OFF[0] = time.time() + 1800
             SEARCH_OFF[1] = time.time()
             failed = True
@@ -213,11 +324,24 @@ def lookup(code):
         ttl = HIT_TTL if c.get("magnets") else MISS_TTL
         if time.time() - c.get("ts", 0) < ttl:
             return c.get("vid", ""), c.get("magnets", [])
+    if upstream_paused():
+        log("upstream paused (fault backoff), serving cache only:", code)
+        raise UpstreamDown(HEALTH["last_error"] or "upstream fault backoff")
     vid, conclusive = find_id(code)
     if not vid and not conclusive:
         log("lookup inconclusive (upstream failure), not caching miss:", code)
+        if HEALTH["down"]:
+            raise UpstreamDown(HEALTH["last_error"] or "upstream failure")
         return "", []
-    mags = parse_magnets(fetch("/v/" + vid), code) if vid else []
+    if vid:
+        try:
+            mags = parse_magnets(fetch("/v/" + vid), code)
+            record_success()
+        except Exception as e:
+            record_failure(e)
+            raise
+    else:
+        mags = []
     with lock:
         RESULTS[code] = {"ts": time.time(), "vid": vid or "", "magnets": mags}
     save_results()
@@ -283,11 +407,17 @@ def cached_items(limit=20):
 def search(q):
     code = extract_code(q)
     if not code:
+        if upstream_paused():
+            raise UpstreamDown(HEALTH["last_error"] or "upstream fault backoff")
         return cached_items()  # Prowlarr create-test sends empty q; empty result = judged faulty
     try:
         vid, mags = lookup(code)
+    except UpstreamDown:
+        raise
     except Exception as e:
         log("search error", code, repr(e))
+        if HEALTH["down"]:
+            raise UpstreamDown(HEALTH["last_error"] or str(e))
         return []
     log("search", code, vid, len(mags), "magnets")
     return [(code, vid, m) for m in mags]
@@ -318,6 +448,11 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, caps_xml(), "application/xml; charset=utf-8")
         try:
             return self.send(200, rss(search(p.get("q", ""))))
+        except UpstreamDown as e:
+            log("upstream down, 503:", e)
+            return self.send(503, '<error code="900" description="javdb upstream fault: '
+                             + escape(str(e)[:160], {'"': "&quot;"}) + '"/>',
+                             "application/xml")
         except Exception as e:
             log("error", p.get("q"), repr(e))
             return self.send(200, rss(cached_items()))
@@ -325,5 +460,7 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     log("javdb-torznab on", PORT, "base", BASE, "cached ids", len(IDS),
-        "cached results", len(RESULTS), "cookie", "yes" if user_cookie() else "no")
+        "cached results", len(RESULTS), "cookie", "yes" if user_cookie() else "no",
+        "pushover", "yes" if os.environ.get("PUSHOVER_TOKEN") else "no",
+        "health", "down" if HEALTH["down"] else "ok")
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
