@@ -5,10 +5,14 @@ JAVDB_COOKIE (optional logged-in cookie; or cookie.txt in DATA_DIR, legacy compa
 DATA_DIR (/data), HTTPS_PROXY/HTTP_PROXY honoured by urllib.
 PUSHOVER_USER/PUSHOVER_TOKEN[/PUSHOVER_DEVICE]: fault alerts (optional).
 Cache: ids.json (code->vid, legacy format reused), results.json
-(hit ~30d / miss ~14d, per-code TTL jitter spreads expiry = rotation).
-Slow anti-ban pacing (owner: no hurry, 2026-12-16): 12-25s per upstream
-request, burst pause 5-10min every 20 requests, hourly budget 60 and
-daily budget 240 upstream requests. Budget/pause exhausted: serve stale
+(hit ~60d / miss ~30d, per-code TTL jitter spreads expiry = rotation).
+Slow anti-ban pacing (owner: no hurry, 2026-12-16; 240/day still judged
+machine-like, cut to human scale): 30-75s per upstream request, burst
+pause 30-60min every 4 requests, hourly budget 8 and daily budget 60
+upstream requests (a normal user browses a few dozen pages/day; the
+account is shared with ranking plugins + manual browsing, so the indexer
+gets only a fraction). Hourly cap + burst pauses spread the daily budget
+over at least ~8 hours instead of one concentrated sweep. Budget/pause exhausted: serve stale
 cache if any, else empty result (200, not cached, no 503) so the nightly
 subscription sweep rotates through the pool over ~2 weeks instead of
 hammering ~1200 codes/night (the 2026-12-15/16 account suspensions).
@@ -26,18 +30,18 @@ BASE = os.environ.get("JAVDB_BASE", "https://javdb.com").rstrip("/")
 PORT = int(os.environ.get("PORT", "9797"))
 APIKEY = os.environ.get("TORZNAB_API_KEY") or os.environ.get("APIKEY", "")
 DATA = os.environ.get("DATA_DIR", "/data")
-HIT_TTL = int(os.environ.get("HIT_TTL", str(30 * 86400)))
-MISS_TTL = int(os.environ.get("MISS_TTL", str(14 * 86400)))
+HIT_TTL = int(os.environ.get("HIT_TTL", str(60 * 86400)))
+MISS_TTL = int(os.environ.get("MISS_TTL", str(30 * 86400)))
 MAX_RESULTS = int(os.environ.get("MAX_RESULTS", "3"))
 SEEDERS = int(os.environ.get("SEEDERS", "5"))
 SIZE_FALLBACK = int(os.environ.get("SIZE_FALLBACK", str(6 * 1024 ** 3)))
-MIN_INTERVAL = float(os.environ.get("MIN_INTERVAL", "12"))
-JITTER_MAX = float(os.environ.get("JITTER_MAX", "13"))
-HOURLY_BUDGET = int(os.environ.get("HOURLY_BUDGET", "60"))
-DAILY_BUDGET = int(os.environ.get("DAILY_BUDGET", "240"))
-BURST_LIMIT = int(os.environ.get("BURST_LIMIT", "20"))
-BURST_PAUSE_MIN = int(os.environ.get("BURST_PAUSE_MIN_S", "300"))
-BURST_PAUSE_MAX = int(os.environ.get("BURST_PAUSE_MAX_S", "600"))
+MIN_INTERVAL = float(os.environ.get("MIN_INTERVAL", "30"))
+JITTER_MAX = float(os.environ.get("JITTER_MAX", "45"))
+HOURLY_BUDGET = int(os.environ.get("HOURLY_BUDGET", "8"))
+DAILY_BUDGET = int(os.environ.get("DAILY_BUDGET", "60"))
+BURST_LIMIT = int(os.environ.get("BURST_LIMIT", "4"))
+BURST_PAUSE_MIN = int(os.environ.get("BURST_PAUSE_MIN_S", "1800"))
+BURST_PAUSE_MAX = int(os.environ.get("BURST_PAUSE_MAX_S", "3600"))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 os.makedirs(DATA, exist_ok=True)
@@ -357,7 +361,7 @@ def ttl_for(code, magnets):
     """Per-code TTL jitter (deterministic hash) spreads cache expiry
     across days so the nightly sweep rotates instead of bursting."""
     base = HIT_TTL if magnets else MISS_TTL
-    spread = 5 * 86400 if magnets else 3 * 86400
+    spread = 10 * 86400 if magnets else 5 * 86400
     h = sum((i + 1) * ord(ch) for i, ch in enumerate(code)) % (2 * spread)
     return base - spread + h
 
