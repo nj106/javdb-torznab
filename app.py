@@ -4,7 +4,14 @@ Stdlib only. Env: JAVDB_BASE, PORT (9797), APIKEY/TORZNAB_API_KEY (optional),
 JAVDB_COOKIE (optional logged-in cookie; or cookie.txt in DATA_DIR, legacy compat),
 DATA_DIR (/data), HTTPS_PROXY/HTTP_PROXY honoured by urllib.
 PUSHOVER_USER/PUSHOVER_TOKEN[/PUSHOVER_DEVICE]: fault alerts (optional).
-Cache: ids.json (code->vid, legacy format reused), results.json (hit 7d / miss 24h).
+Cache: ids.json (code->vid, legacy format reused), results.json
+(hit ~30d / miss ~14d, per-code TTL jitter spreads expiry = rotation).
+Slow anti-ban pacing (owner: no hurry, 2026-12-16): 12-25s per upstream
+request, burst pause 5-10min every 20 requests, hourly budget 60 and
+daily budget 240 upstream requests. Budget/pause exhausted: serve stale
+cache if any, else empty result (200, not cached, no 503) so the nightly
+subscription sweep rotates through the pool over ~2 weeks instead of
+hammering ~1200 codes/night (the 2026-12-15/16 account suspensions).
 Health: first upstream search/detail failure (302 loop, login
 redirect, network) => account-anomaly state: one Pushover alert, upstream
 lookups paused with exponential backoff (6h -> 24h cap, cached hits still
@@ -19,13 +26,18 @@ BASE = os.environ.get("JAVDB_BASE", "https://javdb.com").rstrip("/")
 PORT = int(os.environ.get("PORT", "9797"))
 APIKEY = os.environ.get("TORZNAB_API_KEY") or os.environ.get("APIKEY", "")
 DATA = os.environ.get("DATA_DIR", "/data")
-HIT_TTL = int(os.environ.get("HIT_TTL", str(7 * 86400)))
-MISS_TTL = int(os.environ.get("MISS_TTL", "86400"))
+HIT_TTL = int(os.environ.get("HIT_TTL", str(30 * 86400)))
+MISS_TTL = int(os.environ.get("MISS_TTL", str(14 * 86400)))
 MAX_RESULTS = int(os.environ.get("MAX_RESULTS", "3"))
 SEEDERS = int(os.environ.get("SEEDERS", "5"))
 SIZE_FALLBACK = int(os.environ.get("SIZE_FALLBACK", str(6 * 1024 ** 3)))
-MIN_INTERVAL = float(os.environ.get("MIN_INTERVAL", "5"))
-JITTER_MAX = float(os.environ.get("JITTER_MAX", "3"))
+MIN_INTERVAL = float(os.environ.get("MIN_INTERVAL", "12"))
+JITTER_MAX = float(os.environ.get("JITTER_MAX", "13"))
+HOURLY_BUDGET = int(os.environ.get("HOURLY_BUDGET", "60"))
+DAILY_BUDGET = int(os.environ.get("DAILY_BUDGET", "240"))
+BURST_LIMIT = int(os.environ.get("BURST_LIMIT", "20"))
+BURST_PAUSE_MIN = int(os.environ.get("BURST_PAUSE_MIN_S", "300"))
+BURST_PAUSE_MAX = int(os.environ.get("BURST_PAUSE_MAX_S", "600"))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 os.makedirs(DATA, exist_ok=True)
@@ -44,6 +56,16 @@ HEALTH_FILE = os.path.join(DATA, "health.json")
 health_lock = threading.Lock()
 HEALTH = {"streak": 0, "down": False, "since": 0.0, "last_alert": 0.0,
           "backoff_until": 0.0, "backoff_s": BACKOFF_BASE, "last_error": ""}
+
+
+BUDGET_FILE = os.path.join(DATA, "budget.json")
+BUDGET = {"day": "", "day_count": 0, "hour": "", "hour_count": 0,
+          "burst_count": 0, "pause_until": 0.0}
+
+
+class BudgetExhausted(Exception):
+    """Anti-ban pacing budget/pause: not an upstream fault. Callers serve
+    stale cache or empty; never counted as failure, never cached as miss."""
 
 
 def _load(path, default):
@@ -187,7 +209,51 @@ def user_cookie():
     return v[7:].strip() if v.lower().startswith("cookie:") else v
 
 
+def _budget_load():
+    saved = _load(BUDGET_FILE, {})
+    if isinstance(saved, dict):
+        BUDGET.update({k: saved[k] for k in BUDGET if k in saved})
+
+
+def _budget_save():
+    try:
+        _save(BUDGET_FILE, BUDGET)
+    except Exception as e:
+        log("budget save failed", e)
+
+
+def budget_check_and_count():
+    """Count one upstream request against pacing budgets; raise
+    BudgetExhausted when hourly/daily cap or burst pause is active."""
+    now = time.time()
+    day = time.strftime("%F", time.localtime(now))
+    hour = time.strftime("%F %H", time.localtime(now))
+    with health_lock:
+        if BUDGET["day"] != day:
+            BUDGET.update(day=day, day_count=0, burst_count=0, pause_until=0.0)
+        if BUDGET["hour"] != hour:
+            BUDGET.update(hour=hour, hour_count=0)
+        if now < BUDGET["pause_until"]:
+            raise BudgetExhausted(f"burst pause until {time.strftime('%T', time.localtime(BUDGET['pause_until']))}")
+        if BUDGET["hour_count"] >= HOURLY_BUDGET:
+            raise BudgetExhausted(f"hourly budget {HOURLY_BUDGET} reached")
+        if BUDGET["day_count"] >= DAILY_BUDGET:
+            raise BudgetExhausted(f"daily budget {DAILY_BUDGET} reached")
+        BUDGET["day_count"] += 1
+        BUDGET["hour_count"] += 1
+        BUDGET["burst_count"] += 1
+        if BUDGET["burst_count"] >= BURST_LIMIT:
+            BUDGET["burst_count"] = 0
+            BUDGET["pause_until"] = now + random.uniform(BURST_PAUSE_MIN, BURST_PAUSE_MAX)
+            log("burst pause set until", time.strftime("%T", time.localtime(BUDGET["pause_until"])))
+        _budget_save()
+
+
+_budget_load()
+
+
 def fetch(path):
+    budget_check_and_count()
     with net_lock:
         wait = MIN_INTERVAL + random.uniform(0, JITTER_MAX) - (time.time() - last_req[0])
         if wait > 0:
@@ -233,6 +299,8 @@ def find_id(code):
         hits = scan_list(fetch("/search?q=" + urllib.parse.quote(code) + "&f=all"))
         searched = True
         record_success()
+    except BudgetExhausted:
+        raise
     except Exception as e:
         log("search failed:", e)
         record_failure(e)
@@ -285,17 +353,29 @@ def latest(mags):
     return sorted(mags, key=lambda m: m.get("date") or "", reverse=True)[:MAX_RESULTS]
 
 
+def ttl_for(code, magnets):
+    """Per-code TTL jitter (deterministic hash) spreads cache expiry
+    across days so the nightly sweep rotates instead of bursting."""
+    base = HIT_TTL if magnets else MISS_TTL
+    spread = 5 * 86400 if magnets else 3 * 86400
+    h = sum((i + 1) * ord(ch) for i, ch in enumerate(code)) % (2 * spread)
+    return base - spread + h
+
+
 def lookup(code):
     """Returns (vid, magnets) using persistent result cache."""
     c = RESULTS.get(code)
     if c and c.get("v") == 2:
-        ttl = HIT_TTL if c.get("magnets") else MISS_TTL
-        if time.time() - c.get("ts", 0) < ttl:
+        if time.time() - c.get("ts", 0) < ttl_for(code, c.get("magnets")):
             return c.get("vid", ""), latest(c.get("magnets", []))
     if upstream_paused():
         log("upstream paused (fault backoff), serving cache only:", code)
         raise UpstreamDown(HEALTH["last_error"] or "upstream fault backoff")
-    vid, conclusive = find_id(code)
+    try:
+        vid, conclusive = find_id(code)
+    except BudgetExhausted as e:
+        log("pacing budget, serving stale/empty:", code, e)
+        return (c.get("vid", ""), latest(c.get("magnets", []))) if c else ("", [])
     if not vid and not conclusive:
         log("lookup inconclusive (upstream failure), not caching miss:", code)
         if HEALTH["down"]:
@@ -305,6 +385,9 @@ def lookup(code):
         try:
             mags = latest(parse_magnets(fetch("/v/" + vid), code))
             record_success()
+        except BudgetExhausted as e:
+            log("pacing budget on detail, serving stale/empty:", code, e)
+            return (c.get("vid", ""), latest(c.get("magnets", []))) if c else (vid, [])
         except Exception as e:
             record_failure(e)
             raise
