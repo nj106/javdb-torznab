@@ -50,10 +50,10 @@ alerts = []
 app.pushover = lambda t, m: alerts.append((t, m)) or True
 app.HEALTH.update(streak=0, down=False, backoff_until=0.0, backoff_s=app.BACKOFF_BASE)
 err = Exception('HTTP Error 302: redirect infinite loop')
-app.record_failure(err); app.record_failure(err)
-assert not app.HEALTH['down'] and not alerts
-app.record_failure(err)
+app.record_failure(err)  # 故障即停：首次失败立即退避
 assert app.HEALTH['down'] and len(alerts) == 1 and '故障' in alerts[0][0]
+assert app.BACKOFF_BASE == 6 * 3600 and app.BACKOFF_MAX == 24 * 3600
+assert app.MIN_INTERVAL == 5 and app.JITTER_MAX == 3
 assert app.upstream_paused()
 try:
     app.lookup('ZZZZ-999'); assert False, 'paused lookup must raise UpstreamDown (503)'
@@ -65,7 +65,7 @@ except app.UpstreamDown:
     pass
 assert 'ZZZZ-999' not in app.RESULTS
 app.record_failure(err)  # 探活仍失败：退避翻倍，6h 内不重复告警
-assert len(alerts) == 1 and app.HEALTH['backoff_s'] == app.BACKOFF_BASE * 2
+assert len(alerts) == 1 and app.HEALTH['backoff_s'] == app.BACKOFF_BASE * 2  # 6h->12h
 app.record_success()
 assert not app.HEALTH['down'] and app.HEALTH['streak'] == 0
 assert len(alerts) == 2 and '恢复' in alerts[1][0]
@@ -80,3 +80,16 @@ assert len(eds) == 1 and eds[0]['link_type'] == 'ed2k' and eds[0]['magnet'].star
 xml_ed = app.rss([('STARS-842', 'vid2', eds[0])])
 assert '<guid>ed2k://|file|' in xml_ed and 'magneturl' not in xml_ed and 'ed2k://' in xml_ed
 print('UNIT_OK')
+
+# 只取最新前 3（按 date 降序）
+many = [dict(m, name=f'SNOS-494-{d}', date=d) for d in
+        ('20250101', '20260301', '20260201', '20260401', '20260101')]
+top = app.latest(many)
+assert [x['date'] for x in top] == ['20260401', '20260301', '20260201']
+# 无分页回退：搜索失败只打 1 次上游、判 inconclusive 不缓存 miss
+calls = []
+app.HEALTH.update(streak=0, down=False, backoff_until=0.0, backoff_s=app.BACKOFF_BASE)
+app.fetch = lambda p: calls.append(p) or (_ for _ in ()).throw(Exception('302 loop'))
+vid, concl = app.find_id('QQQQ-123')
+assert vid is None and concl is False and len(calls) == 1 and 'video_codes' not in calls[0]
+print('ANTIBAN_OK')

@@ -5,12 +5,12 @@ JAVDB_COOKIE (optional logged-in cookie; or cookie.txt in DATA_DIR, legacy compa
 DATA_DIR (/data), HTTPS_PROXY/HTTP_PROXY honoured by urllib.
 PUSHOVER_USER/PUSHOVER_TOKEN[/PUSHOVER_DEVICE]: fault alerts (optional).
 Cache: ids.json (code->vid, legacy format reused), results.json (hit 7d / miss 24h).
-Health: 3 consecutive upstream search/detail failures (302 loop, login
+Health: first upstream search/detail failure (302 loop, login
 redirect, network) => account-anomaly state: one Pushover alert, upstream
-lookups paused with exponential backoff (30m -> 6h cap, cached hits still
+lookups paused with exponential backoff (6h -> 24h cap, cached hits still
 served), probe after backoff, Pushover again on recovery. Repeat alerts
 while down are throttled to one per 6h."""
-import html, json, os, re, threading, time, urllib.parse, urllib.request, http.cookiejar
+import html, json, os, random, re, threading, time, urllib.parse, urllib.request, http.cookiejar
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape
@@ -21,10 +21,11 @@ APIKEY = os.environ.get("TORZNAB_API_KEY") or os.environ.get("APIKEY", "")
 DATA = os.environ.get("DATA_DIR", "/data")
 HIT_TTL = int(os.environ.get("HIT_TTL", str(7 * 86400)))
 MISS_TTL = int(os.environ.get("MISS_TTL", "86400"))
-MAX_PAGES = int(os.environ.get("MAX_CODE_PAGES", "20"))
+MAX_RESULTS = int(os.environ.get("MAX_RESULTS", "3"))
 SEEDERS = int(os.environ.get("SEEDERS", "5"))
 SIZE_FALLBACK = int(os.environ.get("SIZE_FALLBACK", str(6 * 1024 ** 3)))
-MIN_INTERVAL = float(os.environ.get("MIN_INTERVAL", "1.2"))
+MIN_INTERVAL = float(os.environ.get("MIN_INTERVAL", "5"))
+JITTER_MAX = float(os.environ.get("JITTER_MAX", "3"))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 os.makedirs(DATA, exist_ok=True)
@@ -34,11 +35,10 @@ COOKIE_FILE = os.path.join(DATA, "cookie.txt")
 lock = threading.Lock()
 net_lock = threading.Lock()
 last_req = [0.0]
-SEARCH_OFF = [0.0, 0.0]
 
-FAIL_THRESHOLD = int(os.environ.get("FAIL_THRESHOLD", "3"))
-BACKOFF_BASE = int(os.environ.get("BACKOFF_BASE_S", "1800"))
-BACKOFF_MAX = int(os.environ.get("BACKOFF_MAX_S", str(6 * 3600)))
+FAIL_THRESHOLD = int(os.environ.get("FAIL_THRESHOLD", "1"))
+BACKOFF_BASE = int(os.environ.get("BACKOFF_BASE_S", str(6 * 3600)))
+BACKOFF_MAX = int(os.environ.get("BACKOFF_MAX_S", str(24 * 3600)))
 ALERT_REPEAT = int(os.environ.get("ALERT_REPEAT_S", str(6 * 3600)))
 HEALTH_FILE = os.path.join(DATA, "health.json")
 health_lock = threading.Lock()
@@ -136,7 +136,7 @@ def record_failure(err):
                           backoff_until=now + BACKOFF_BASE, last_alert=now)
             alert = (f"连续 {HEALTH['streak']} 次上游搜索失败"
                      f"（{HEALTH['last_error']}），疑似 JavDB 账号临时停用"
-                     f"或 cookie 失效。已退避停查 {BACKOFF_BASE // 60} 分钟，"
+                     f"或 cookie 失效。已退避停查 {BACKOFF_BASE // 3600} 小时，"
                      "恢复后自动通知；无需换 cookie，先等账号恢复。")
         elif HEALTH["down"]:
             HEALTH["backoff_s"] = min(HEALTH["backoff_s"] * 2, BACKOFF_MAX)
@@ -144,7 +144,7 @@ def record_failure(err):
             if now - HEALTH["last_alert"] >= ALERT_REPEAT:
                 HEALTH["last_alert"] = now
                 alert = (f"上游仍异常（{HEALTH['last_error']}），"
-                         f"退避延长至 {HEALTH['backoff_s'] // 60} 分钟。")
+                         f"退避延长至 {HEALTH['backoff_s'] // 3600} 小时。")
         _health_save()
         down, until = HEALTH["down"], HEALTH["backoff_until"]
     if alert:
@@ -189,7 +189,7 @@ def user_cookie():
 
 def fetch(path):
     with net_lock:
-        wait = MIN_INTERVAL - (time.time() - last_req[0])
+        wait = MIN_INTERVAL + random.uniform(0, JITTER_MAX) - (time.time() - last_req[0])
         if wait > 0:
             time.sleep(wait)
         try:
@@ -229,19 +229,14 @@ def find_id(code):
     if code in IDS:
         return IDS[code], True
     hits, searched, failed = {}, False, False
-    if time.time() > SEARCH_OFF[0] or (user_cookie() and time.time() - SEARCH_OFF[1] > 300):
-        try:
-            hits = scan_list(fetch("/search?q=" + urllib.parse.quote(code) + "&f=all"))
-            searched = bool(hits)
-            record_success()
-        except Exception as e:
-            log("search failed, using code listing for 30 min:", e)
-            record_failure(e)
-            SEARCH_OFF[0] = time.time() + 1800
-            SEARCH_OFF[1] = time.time()
-            failed = True
-    else:
-        failed = True  # search suppressed after a recent failure: not proof of absence
+    try:
+        hits = scan_list(fetch("/search?q=" + urllib.parse.quote(code) + "&f=all"))
+        searched = True
+        record_success()
+    except Exception as e:
+        log("search failed:", e)
+        record_failure(e)
+        failed = True
     with lock:
         IDS.update(hits)
     if code in hits:
@@ -250,47 +245,9 @@ def find_id(code):
     if searched:
         save_ids()
         return None, True
-    prefix = code.split("-")[0]
-    num = int(re.sub(r"\D", "", code.split("-")[1]) or 0)
-    pages = {}
-    pages_failed = [False]
-
-    def page(n):
-        if n not in pages:
-            try:
-                h = scan_list(fetch(f"/video_codes/{urllib.parse.quote(prefix)}?f=download&page={n}"))
-            except Exception as e:
-                log("video_codes failed", prefix, n, e)
-                h = {}
-                pages_failed[0] = True
-            with lock:
-                IDS.update(h)
-            nums = sorted(int(re.sub(r"\D", "", c.split("-")[1]) or 0) for c in h if c.startswith(prefix + "-"))
-            pages[n] = (nums[0], nums[len(nums) // 2], nums[-1]) if nums else None
-        return pages[n]
-
-    lo, hi, n = 1, None, 1
-    while len(pages) < MAX_PAGES and code not in IDS:
-        r = page(n)
-        if r is None or r[1] < num:
-            hi = n
-            break
-        lo, n = n, n * 2
-    while hi and hi - lo > 1 and len(pages) < MAX_PAGES and code not in IDS:
-        mid = (lo + hi) // 2
-        r = page(mid)
-        if r is None or r[1] < num:
-            hi = mid
-        else:
-            lo = mid
-    for n in (lo, hi, lo - 1, (hi or lo) + 1, lo - 2, (hi or lo) + 2):
-        if code in IDS or not n or n < 1 or len(pages) >= MAX_PAGES:
-            break
-        page(n)
-    save_ids()
-    vid = IDS.get(code)
-    return vid, bool(vid) or not (failed or pages_failed[0])
-
+    # Anti-ban: no /video_codes pagination fallback. Search failure is
+    # inconclusive (do not cache as miss); conclusive empty search is a miss.
+    return None, not failed
 
 def _ed2k_size(link):
     m = re.match(r"ed2k://\|file\|[^|]*\|(\d+)\|", link or "")
@@ -323,13 +280,18 @@ def parse_magnets(page_html, code):
     return out
 
 
+def latest(mags):
+    """Only the newest MAX_RESULTS download links, by update date desc."""
+    return sorted(mags, key=lambda m: m.get("date") or "", reverse=True)[:MAX_RESULTS]
+
+
 def lookup(code):
     """Returns (vid, magnets) using persistent result cache."""
     c = RESULTS.get(code)
     if c and c.get("v") == 2:
         ttl = HIT_TTL if c.get("magnets") else MISS_TTL
         if time.time() - c.get("ts", 0) < ttl:
-            return c.get("vid", ""), c.get("magnets", [])
+            return c.get("vid", ""), latest(c.get("magnets", []))
     if upstream_paused():
         log("upstream paused (fault backoff), serving cache only:", code)
         raise UpstreamDown(HEALTH["last_error"] or "upstream fault backoff")
@@ -341,7 +303,7 @@ def lookup(code):
         return "", []
     if vid:
         try:
-            mags = parse_magnets(fetch("/v/" + vid), code)
+            mags = latest(parse_magnets(fetch("/v/" + vid), code))
             record_success()
         except Exception as e:
             record_failure(e)
