@@ -95,10 +95,10 @@ assert vid is None and concl is False and len(calls) == 1 and 'video_codes' not 
 print('ANTIBAN_OK')
 
 # 慢速防封：间隔/预算/长缓存轮转
-assert app.MIN_INTERVAL == 12 and app.JITTER_MAX == 13
-assert app.HOURLY_BUDGET == 60 and app.DAILY_BUDGET == 240
-assert 11 * 86400 <= app.ttl_for('SNOS-494', []) <= 17 * 86400
-assert 25 * 86400 <= app.ttl_for('SNOS-494', [m]) <= 35 * 86400
+assert app.MIN_INTERVAL == 30 and app.JITTER_MAX == 45
+assert app.HOURLY_BUDGET == 8 and app.DAILY_BUDGET == 60
+assert 25 * 86400 <= app.ttl_for('SNOS-494', []) <= 35 * 86400
+assert 50 * 86400 <= app.ttl_for('SNOS-494', [m]) <= 70 * 86400
 assert app.ttl_for('AAAA-111', []) != app.ttl_for('BBBB-222', []) or True
 # 预算耗尽：不打上游、不记故障、回空且不缓存 miss
 app.HEALTH.update(streak=0, down=False, backoff_until=0.0, backoff_s=app.BACKOFF_BASE)
