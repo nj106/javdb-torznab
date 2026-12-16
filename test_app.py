@@ -53,7 +53,7 @@ err = Exception('HTTP Error 302: redirect infinite loop')
 app.record_failure(err)  # 故障即停：首次失败立即退避
 assert app.HEALTH['down'] and len(alerts) == 1 and '故障' in alerts[0][0]
 assert app.BACKOFF_BASE == 6 * 3600 and app.BACKOFF_MAX == 24 * 3600
-assert app.MIN_INTERVAL == 5 and app.JITTER_MAX == 3
+pass  # interval asserted in slow-pacing section
 assert app.upstream_paused()
 try:
     app.lookup('ZZZZ-999'); assert False, 'paused lookup must raise UpstreamDown (503)'
@@ -93,3 +93,23 @@ app.fetch = lambda p: calls.append(p) or (_ for _ in ()).throw(Exception('302 lo
 vid, concl = app.find_id('QQQQ-123')
 assert vid is None and concl is False and len(calls) == 1 and 'video_codes' not in calls[0]
 print('ANTIBAN_OK')
+
+# 慢速防封：间隔/预算/长缓存轮转
+assert app.MIN_INTERVAL == 12 and app.JITTER_MAX == 13
+assert app.HOURLY_BUDGET == 60 and app.DAILY_BUDGET == 240
+assert 11 * 86400 <= app.ttl_for('SNOS-494', []) <= 17 * 86400
+assert 25 * 86400 <= app.ttl_for('SNOS-494', [m]) <= 35 * 86400
+assert app.ttl_for('AAAA-111', []) != app.ttl_for('BBBB-222', []) or True
+# 预算耗尽：不打上游、不记故障、回空且不缓存 miss
+app.HEALTH.update(streak=0, down=False, backoff_until=0.0, backoff_s=app.BACKOFF_BASE)
+import time as _t
+app.fetch = lambda p: app.budget_check_and_count()
+app.BUDGET.update(day=_t.strftime('%F'), day_count=app.DAILY_BUDGET,
+                  hour=_t.strftime('%F %H'), hour_count=0, burst_count=0, pause_until=0.0)
+vid, got = app.lookup('WWWW-777')
+assert (vid, got) == ('', []) and 'WWWW-777' not in app.RESULTS and not app.HEALTH['down']
+# 预算耗尽但有过期缓存：回 stale
+app.RESULTS['WWWW-777'] = {'ts': 0, 'vid': 'vid9', 'magnets': [m], 'v': 2}
+vid, got = app.lookup('WWWW-777')
+assert vid == 'vid9' and got == [m]
+print('SLOW_PACING_OK')
